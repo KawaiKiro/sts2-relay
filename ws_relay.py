@@ -7,7 +7,7 @@
 경로
   GET /                      → "ok" (헬스체크 / 잠든 서버 깨우기)
   WS  /host                  → 새 방 생성. 첫 메시지: 0x81 + 코드6
-  WS  /host/<코드>            → 호스트 재접속 시 같은 코드 유지
+  WS  /host/<코드>/<토큰>     → 호스트 재접속 시 같은 코드 유지 (첫 메시지: 0x81 + 코드6 + 토큰16)
   WS  /join/<코드>            → 참가. 첫 메시지: 0x83 + sid(u32 LE) / 0x85 방 없음 / 0x86 꽉 참
 
 호스트 ↔ 서버  0x11 + sid + payload    (서버 → 호스트: 참가자가 보낸 패킷)
@@ -38,6 +38,7 @@ log = logging.getLogger("relay")
 class Room:
     def __init__(self, code):
         self.code = code
+        self.token = secrets.token_hex(8)   # 호스트 재접속용 비밀 토큰
         self.host = None
         self.sessions = {}      # sid -> websocket
         self.next_sid = 1
@@ -70,10 +71,10 @@ async def close_room_later(room):
         log.info("room %s closed", room.code)
 
 
-async def handle_host(ws, want):
+async def handle_host(ws, want, token):
     room = rooms.get(want) if want else None
-    if room is not None and room.host is not None:
-        room = None  # 이미 살아있는 호스트가 있으면 새 방
+    if room is not None and token != room.token:
+        room = None  # 토큰이 맞아야 기존 방을 이어받음
     if room is None:
         if len(rooms) >= MAX_ROOMS:
             await ws.close(1013, "server full")
@@ -86,8 +87,12 @@ async def handle_host(ws, want):
     if room.reaper:
         room.reaper.cancel()
         room.reaper = None
+    old = room.host
     room.host = ws
-    await ws.send(b"\x81" + room.code.encode())
+    if old is not None:
+        # 프록시 때문에 아직 안 끊긴 예전 연결은 정리
+        asyncio.create_task(old.close(1000, "replaced"))
+    await ws.send(b"\x81" + room.code.encode() + room.token.encode())
     try:
         async for msg in ws:
             if not isinstance(msg, bytes) or len(msg) < 5 or msg[0] != 0x11:
@@ -137,7 +142,8 @@ async def handle_join(ws, code):
 async def handler(ws):
     parts = [p for p in ws.request.path.split("?")[0].split("/") if p]
     if parts and parts[0] == "host":
-        await handle_host(ws, parts[1].upper() if len(parts) > 1 else None)
+        await handle_host(ws, parts[1].upper() if len(parts) > 1 else None,
+                          parts[2] if len(parts) > 2 else None)
     elif len(parts) == 2 and parts[0] == "join":
         await handle_join(ws, parts[1].upper())
     else:
