@@ -7,7 +7,7 @@
 경로
   GET /                      → "ok" (헬스체크 / 잠든 서버 깨우기)
   WS  /host                  → 새 방 생성. 첫 메시지: 0x81 + 코드6
-  WS  /host/<코드>/<토큰>     → 호스트 재접속 시 같은 코드 유지 (첫 메시지: 0x81 + 코드6 + 토큰16)
+  WS  /host/<코드>/<토큰>     → 같은 코드로 재접속/재개설 (폰에 저장된 코드 재사용; 첫 메시지: 0x81 + 코드6 + 토큰)
   WS  /join/<코드>            → 참가. 첫 메시지: 0x83 + sid(u32 LE) / 0x85 방 없음 / 0x86 꽉 참
 
 호스트 ↔ 서버  0x11 + sid + payload    (서버 → 호스트: 참가자가 보낸 패킷)
@@ -27,7 +27,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-HOST_GRACE = 45.0          # 호스트가 끊겨도 이 시간 동안 방 유지 (재접속 대기)
+HOST_GRACE = float(os.environ.get("HOST_GRACE", "45"))  # 호스트가 끊겨도 이 시간 동안 방 유지 (재접속 대기)
 MAX_CLIENTS_PER_ROOM = 8
 MAX_ROOMS = 300
 MAX_MSG = 64 * 1024
@@ -71,10 +71,27 @@ async def close_room_later(room):
         log.info("room %s closed", room.code)
 
 
+def valid_code(c):
+    return c is not None and len(c) == 6 and all(ch in ALPHABET for ch in c)
+
+
+def valid_token(t):
+    return t is not None and 8 <= len(t) <= 64 and all(ch in "0123456789abcdef" for ch in t)
+
+
 async def handle_host(ws, want, token):
     room = rooms.get(want) if want else None
     if room is not None and token != room.token:
         room = None  # 토큰이 맞아야 기존 방을 이어받음
+    if room is None and valid_code(want) and valid_token(token) and want not in rooms:
+        # 폰에 저장된 고정 코드로 방을 다시 여는 경우 (게임이 재시작돼도 코드 유지)
+        if len(rooms) >= MAX_ROOMS:
+            await ws.close(1013, "server full")
+            return
+        room = Room(want)
+        room.token = token
+        rooms[want] = room
+        log.info("room %s reopened with saved code", want)
     if room is None:
         if len(rooms) >= MAX_ROOMS:
             await ws.close(1013, "server full")
